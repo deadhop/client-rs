@@ -43,13 +43,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo publish --dry-run
       - name: Already on crates.io?
         id: published
         run: |
           v="${GITHUB_REF_NAME#v}"
           code="$(curl -s -o /dev/null -w '%{http_code}' -A 'deadhop/client-rs publish workflow' "https://crates.io/api/v1/crates/deadhop-client/$v")"
           if [ "$code" = 200 ]; then echo "deadhop-client $v is already published: skipping"; echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - run: cargo publish --dry-run
+        if: steps.published.outputs.skip != 'true'
       - uses: rust-lang/crates-io-auth-action@v1
         if: steps.published.outputs.skip != 'true'
         id: auth

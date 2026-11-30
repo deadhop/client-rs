@@ -28,11 +28,11 @@ publish, so do the first release soon.
    ```
 
 4. **Revoke the token** (*API Tokens → Revoke*). It is no longer needed.
-5. **Set up trusted publishing.** On the crate's page: *Settings → Trusted Publishing → Add*:
+5. **Set up trusted publishing.** On the crate's page: *Settings → Trusted Publishing*, click
+   *Add* and choose GitHub:
 
    | Field | Value |
    | --- | --- |
-   | Publisher | GitHub |
    | Repository owner | `deadhop` |
    | Repository name | `client-rs` |
    | Workflow filename | `publish.yml` |
@@ -43,8 +43,8 @@ publish, so do the first release soon.
    `v*`. Add required reviewers if releases should wait for a person's approval.
 7. **Tag it:** `git tag v0.1.0 && git push origin v0.1.0`. The workflow sees 0.1.0 already on
    crates.io and skips the upload, so the tag records what was published.
-8. Optionally, under *Settings → Trusted Publishing*, require trusted publishing for every new
-   version, so no token can publish this crate again.
+8. Optionally, in the crate's *Settings*, tick *Require trusted publishing for all new
+   versions*, so no API token can publish this crate again.
 9. Add `co-owners` if more people should be able to manage the crate:
    `cargo owner --add github:deadhop:<team>` or a user name.
 
@@ -62,7 +62,8 @@ the packaging dry run, gets a short-lived token from crates.io through `id-token
 publishes. A version on crates.io is permanent; a bad one can be yanked (`cargo yank`) but not
 replaced.
 
-After the first release, add the crates.io and docs.rs badges to the README:
+After the first release, change the README's install line to `cargo add deadhop-client`, and
+add the crates.io and docs.rs badges:
 
 ```md
 [![crates.io](https://img.shields.io/crates/v/deadhop-client?style=for-the-badge)](https://crates.io/crates/deadhop-client)

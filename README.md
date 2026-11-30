@@ -23,9 +23,12 @@ the Rust sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/main/
 and has no UI: show the invoice with the JavaScript components, or your own page.
 
 ```sh
-cargo add deadhop-client
+cargo add --git https://github.com/deadhop/client-rs deadhop-client
 cargo add tokio --features rt-multi-thread,macros
 ```
+
+Not on crates.io yet: until the first release (`cargo add deadhop-client`), depend on this
+repository.
 
 Rust 1.88 or later, on Tokio. The Nostr cryptography comes from
 [`nostr`](https://crates.io/crates/nostr) (rust-nostr, the same library the deadhop service
@@ -63,9 +66,9 @@ Create one `Deadhop` per process. It is `Clone + Send + Sync` (clones share one 
 hand it to every task that needs it. It connects on first use, keeps one connection, and tries
 again on the next call after a failure.
 
-**Who signs.** Leave out `secret_key` and the client makes a throwaway key: a guest, who can
-create invoices only if the service allows public invoicing, and mines the proof of work it
-asks for first, off the async runtime. Set an `nsec` (or hex) whose public key is in the
+**Who signs.** Leave out `secret_key` and the client makes a throwaway key: a guest. A guest can create
+invoices only if the service allows public invoicing, and first mines the proof of work it asks
+for, off the async runtime. Set an `nsec` (or hex) whose public key is in the
 service's operators (`DEADHOP_ADMINS`) to skip the work. **An operator key can also manage the
 service:** keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).
