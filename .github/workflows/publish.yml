@@ -1,0 +1,59 @@
+# Publishes deadhop-client to crates.io when a tag vX.Y.Z is pushed.
+#
+# Release: set `version` in Cargo.toml, commit, push, then push the tag vX.Y.Z.
+#
+# Trusted publishing (OIDC): the repository holds no crates.io token. On
+# crates.io the crate trusts repository deadhop/client-rs, workflow publish.yml,
+# environment crates-io. The first version had to be published by hand with a
+# token, before trusted publishing could be set up. See RELEASING.md.
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/deadhop-client
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Tag matches the crate version
+        run: |
+          v="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml is $v, the tag is $GITHUB_REF_NAME" >&2; exit 1; }
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo publish --dry-run
+      - name: Already on crates.io?
+        id: published
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          code="$(curl -s -o /dev/null -w '%{http_code}' -A 'deadhop/client-rs publish workflow' "https://crates.io/api/v1/crates/deadhop-client/$v")"
+          if [ "$code" = 200 ]; then echo "deadhop-client $v is already published: skipping"; echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.published.outputs.skip != 'true'
+        id: auth
+      - run: cargo publish
+        if: steps.published.outputs.skip != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

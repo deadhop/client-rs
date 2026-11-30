@@ -1,0 +1,31 @@
+[package]
+name = "deadhop-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Rust client for deadhop: create on-chain bitcoin invoices over ContextVM (MCP over Nostr) and follow them until paid."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/deadhop/client-rs"
+homepage = "https://deadhop.run"
+documentation = "https://docs.rs/deadhop-client"
+keywords = ["bitcoin", "invoice", "payments", "nostr", "contextvm"]
+categories = ["api-bindings", "cryptography::cryptocurrencies", "network-programming"]
+include = ["/README.md", "/src/**/*.rs", "/tests/**/*.rs", "/tests/vectors.json", "/examples/**/*.rs", "/Cargo.toml", "/LICENSE"]
+
+[lib]
+name = "deadhop_client"
+
+[dependencies]
+futures-util = { version = "0.3.31", default-features = false, features = ["std", "sink"] }
+nostr = { version = "0.45.8", default-features = false, features = ["std", "os-rng", "nip44"] }
+rustls = { version = "0.23.27", default-features = false, features = ["std", "tls12", "ring"] }
+serde = "1.0.200"
+serde_json = "1.0.120"
+thiserror = "2.0.12"
+tokio = { version = "1.44", features = ["rt", "time", "sync", "macros", "net"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+webpki-roots = "1.0"
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "time", "net", "sync"] }
