@@ -7,6 +7,11 @@
 //! when the event inside decrypts, carries a valid signature by the service's key,
 //! and names the request's event id in an `e` tag. Anyone can publish a wrap
 //! addressed to us, so without these checks a stranger could answer for the service.
+//!
+//! A relay may ask the client to authenticate (NIP-42) before it delivers anything
+//! addressed to the client's key. The client answers each challenge once per
+//! connection, signed by its own key, and never waits for one: relays that do not
+//! ask see exactly the same traffic as before.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +39,8 @@ use crate::error::{clip, Error, ErrorCode};
 pub(crate) const CTXVM_KIND: u16 = 25910;
 const GIFT_WRAP_KIND: u16 = 1059;
 const EPHEMERAL_GIFT_WRAP_KIND: u16 = 21059;
+/// NIP-42 client authentication event kind.
+const AUTH_KIND: u16 = 22242;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const SEEN_LIMIT: usize = 4096;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -176,18 +183,25 @@ impl Relay {
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
-        tokio::time::timeout(timeout, ws.send(Message::text(req)))
+        tokio::time::timeout(timeout, ws.send(Message::text(req.clone())))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
         let (outbox, mut rx) = mpsc::unbounded_channel::<Message>();
         let acks: Acks = Arc::default();
         let task_acks = acks.clone();
+        let mut auth = Auth::new(self.url.clone(), req);
         let task = tokio::spawn(async move {
-            loop {
+            'conn: loop {
                 tokio::select! {
                     incoming = ws.next() => match incoming {
-                        Some(Ok(Message::Text(text))) => handle(&shared, &task_acks, text.as_str()),
+                        Some(Ok(Message::Text(text))) => {
+                            for reply in handle(&shared, &task_acks, &mut auth, text.as_str()) {
+                                if ws.send(reply).await.is_err() {
+                                    break 'conn;
+                                }
+                            }
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => break,
                     },
@@ -251,16 +265,84 @@ impl Relay {
     }
 }
 
-/// One message from a relay.
-fn handle(shared: &Shared, acks: &Acks, text: &str) {
+/// NIP-42 state of one connection; a reconnect starts with a fresh one.
+struct Auth {
+    /// The relay URL as configured: the relay checks it against its own.
+    url: String,
+    /// Our subscription, sent again once if the relay closes it for want of AUTH.
+    req: String,
+    /// The latest challenge and whether we answered it.
+    challenge: Option<(String, bool)>,
+    resubscribed: bool,
+}
+
+impl Auth {
+    fn new(url: String, req: String) -> Self {
+        Auth {
+            url,
+            req,
+            challenge: None,
+            resubscribed: false,
+        }
+    }
+
+    /// The answer to the latest challenge, unless it was already answered.
+    fn answer(&mut self, keys: &Keys) -> Option<Message> {
+        let (challenge, answered) = self.challenge.as_mut()?;
+        if *answered {
+            return None;
+        }
+        let tags = [
+            Tag::parse(["relay", self.url.as_str()]).ok()?,
+            Tag::parse(["challenge", challenge.as_str()]).ok()?,
+        ];
+        let event = EventBuilder::new(Kind::from_u16(AUTH_KIND), "")
+            .tags(tags)
+            .finalize(keys)
+            .ok()?;
+        *answered = true;
+        Some(Message::text(format!("[\"AUTH\",{}]", event.as_json())))
+    }
+
+    /// The relay closed our subscription until we authenticate: answer the
+    /// challenge if we have not yet, then ask again, once per connection.
+    fn resubscribe(&mut self, keys: &Keys) -> Vec<Message> {
+        if self.resubscribed || self.challenge.is_none() {
+            return Vec::new();
+        }
+        self.resubscribed = true;
+        let mut out: Vec<Message> = self.answer(keys).into_iter().collect();
+        out.push(Message::text(self.req.clone()));
+        out
+    }
+}
+
+/// One message from a relay; returns what to send back.
+fn handle(shared: &Shared, acks: &Acks, auth: &mut Auth, text: &str) -> Vec<Message> {
     let Ok(Value::Array(mut msg)) = serde_json::from_str::<Value>(text) else {
-        return;
+        return Vec::new();
     };
     match msg.first().and_then(Value::as_str) {
         Some("EVENT") if msg.len() >= 3 => shared.receive(msg.swap_remove(2)),
+        Some("AUTH") if msg.len() >= 2 => {
+            let Some(challenge) = msg[1].as_str() else {
+                return Vec::new();
+            };
+            if auth.challenge.as_ref().is_none_or(|(c, _)| c != challenge) {
+                auth.challenge = Some((challenge.to_string(), false));
+            }
+            return auth.answer(&shared.keys).into_iter().collect();
+        }
+        Some("CLOSED") if msg.len() >= 3 => {
+            let ours = msg[1].as_str() == Some(SUBSCRIPTION);
+            let why = msg[2].as_str().unwrap_or_default();
+            if ours && why.starts_with("auth-required:") {
+                return auth.resubscribe(&shared.keys);
+            }
+        }
         Some("OK") if msg.len() >= 4 => {
             let Some(id) = msg[1].as_str() else {
-                return;
+                return Vec::new();
             };
             let waiting = lock(acks).remove(id);
             if let Some(ack) = waiting {
@@ -273,6 +355,7 @@ fn handle(shared: &Shared, acks: &Acks, text: &str) {
         }
         _ => {}
     }
+    Vec::new()
 }
 
 /// Removes a pending request however its wait ends (reply, timeout or cancellation).
