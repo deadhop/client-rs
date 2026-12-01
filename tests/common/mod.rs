@@ -2,6 +2,7 @@
 //!
 //! The relay is a real websocket server speaking NIP-01. The service unwraps each
 //! request like the real one does and answers with whatever the test asks for.
+//! It can also ask for NIP-42 authentication the way deadhop-relay does.
 
 #![allow(dead_code)]
 
@@ -92,6 +93,21 @@ pub enum Tool {
 
 type Sub = (String, Value, mpsc::UnboundedSender<String>);
 
+/// How the relay treats NIP-42 authentication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Never asks (most public relays).
+    Off,
+    /// Sends a challenge on connect and holds a subscription for `#p` until the
+    /// connection authenticated as one of those keys.
+    Hold,
+    /// Like `Hold`, but closes the first subscription of each connection with
+    /// `auth-required:` instead of holding it.
+    CloseFirst,
+    /// Closes every subscription with `auth-required:`.
+    AlwaysClose,
+}
+
 pub struct State {
     pub keys: Keys,
     requests: Mutex<Vec<(Value, Event)>>,
@@ -104,6 +120,14 @@ pub struct State {
     next_conn: AtomicUsize,
     /// Every connection ends when this fires.
     hang_up: broadcast::Sender<()>,
+    url: String,
+    auth_mode: Mutex<AuthMode>,
+    /// Challenges sent, AUTH events received (valid or not) and REQs received.
+    challenges: Mutex<Vec<String>>,
+    auths: Mutex<Vec<Event>>,
+    reqs: AtomicUsize,
+    /// Every event broadcast, so a subscription activated late still gets them.
+    history: Mutex<Vec<Value>>,
 }
 
 pub struct FakeService {
@@ -134,6 +158,9 @@ impl FakeService {
             "create_invoice".to_string(),
             Tool::Fixed(tool_result(invoice(json!({})))),
         );
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}");
         let state = Arc::new(State {
             keys: keys.clone(),
             requests: Mutex::default(),
@@ -144,9 +171,13 @@ impl FakeService {
             jitter: AtomicBool::new(false),
             next_conn: AtomicUsize::new(0),
             hang_up: broadcast::channel(1).0,
+            url: url.clone(),
+            auth_mode: Mutex::new(AuthMode::Off),
+            challenges: Mutex::default(),
+            auths: Mutex::default(),
+            reqs: AtomicUsize::new(0),
+            history: Mutex::default(),
         });
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let accept_state = state.clone();
         let accept = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -155,7 +186,7 @@ impl FakeService {
         });
         FakeService {
             pubkey: keys.public_key().to_hex(),
-            url: format!("ws://127.0.0.1:{port}"),
+            url,
             state,
             accept,
         }
@@ -202,6 +233,23 @@ impl FakeService {
         *self.state.refuse.lock().unwrap() = Some(why.into());
     }
 
+    /// How new connections treat NIP-42 authentication.
+    pub fn auth(&self, mode: AuthMode) {
+        *self.state.auth_mode.lock().unwrap() = mode;
+    }
+
+    pub fn challenges(&self) -> Vec<String> {
+        self.state.challenges.lock().unwrap().clone()
+    }
+
+    pub fn auths(&self) -> Vec<Event> {
+        self.state.auths.lock().unwrap().clone()
+    }
+
+    pub fn reqs(&self) -> usize {
+        self.state.reqs.load(Ordering::SeqCst)
+    }
+
     pub fn jitter(&self) {
         self.state.jitter.store(true, Ordering::SeqCst);
     }
@@ -233,6 +281,7 @@ async fn connection(state: Arc<State>, stream: tokio::net::TcpStream) {
         return;
     };
     let conn = state.next_conn.fetch_add(1, Ordering::SeqCst);
+    let mode = *state.auth_mode.lock().unwrap();
     let mut hang_up = state.hang_up.subscribe();
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -243,6 +292,15 @@ async fn connection(state: Arc<State>, stream: tokio::net::TcpStream) {
             }
         }
     });
+    let challenge = format!("{conn}-{}", Keys::generate().public_key().to_hex());
+    if mode != AuthMode::Off {
+        state.challenges.lock().unwrap().push(challenge.clone());
+        let _ = tx.send(json!(["AUTH", challenge]).to_string());
+    }
+    // The key this connection authenticated as, and a subscription waiting for it.
+    let mut authed: Option<String> = None;
+    let mut held: Option<(String, Value)> = None;
+    let mut closed_one = false;
     loop {
         let msg = tokio::select! {
             msg = source.next() => match msg {
@@ -255,13 +313,44 @@ async fn connection(state: Arc<State>, stream: tokio::net::TcpStream) {
         let msg: Value = serde_json::from_str(text.as_str()).unwrap();
         match msg[0].as_str() {
             Some("REQ") => {
+                state.reqs.fetch_add(1, Ordering::SeqCst);
                 let sub = msg[1].as_str().unwrap().to_string();
-                state
-                    .subs
-                    .lock()
-                    .unwrap()
-                    .insert(conn, (sub.clone(), msg[2].clone(), tx.clone()));
-                let _ = tx.send(json!(["EOSE", sub]).to_string());
+                let filter = msg[2].clone();
+                let close = match mode {
+                    AuthMode::Off | AuthMode::Hold => false,
+                    AuthMode::CloseFirst => !std::mem::replace(&mut closed_one, true),
+                    AuthMode::AlwaysClose => true,
+                };
+                if close {
+                    let why = "auth-required: authenticate as the subscribed key";
+                    let _ = tx.send(json!(["CLOSED", sub, why]).to_string());
+                } else if mode == AuthMode::Off || allowed(&authed, &filter) {
+                    // Asked again after a CLOSED: deliver what it missed meanwhile, as the
+                    // service's reply can come before the client subscribes again.
+                    state.activate(conn, sub, filter, &tx, closed_one);
+                } else {
+                    held = Some((sub, filter));
+                }
+            }
+            Some("AUTH") => {
+                let ev: Event = serde_json::from_value(msg[1].clone()).unwrap();
+                state.auths.lock().unwrap().push(ev.clone());
+                let tags = tag_names(&ev);
+                let valid = mode != AuthMode::Off
+                    && ev.verify().is_ok()
+                    && ev.kind.as_u16() == 22242
+                    && ev.content.is_empty()
+                    && tags.contains(&vec!["relay".to_string(), state.url.clone()])
+                    && tags.contains(&vec!["challenge".to_string(), challenge.clone()]);
+                let why = if valid { "" } else { "invalid: bad auth" };
+                let _ = tx.send(json!(["OK", ev.id.to_hex(), valid, why]).to_string());
+                if valid {
+                    authed = Some(ev.pubkey.to_hex());
+                    if held.as_ref().is_some_and(|(_, f)| allowed(&authed, f)) {
+                        let (sub, filter) = held.take().unwrap();
+                        state.activate(conn, sub, filter, &tx, true);
+                    }
+                }
             }
             Some("EVENT") => {
                 let ev = msg[1].clone();
@@ -290,7 +379,48 @@ async fn connection(state: Arc<State>, stream: tokio::net::TcpStream) {
     writer.abort();
 }
 
+/// Whether a connection authenticated as `authed` may read `filter`.
+fn allowed(authed: &Option<String>, filter: &Value) -> bool {
+    let wanted = filter["#p"].as_array().cloned().unwrap_or_default();
+    authed
+        .as_ref()
+        .is_some_and(|key| wanted.contains(&Value::String(key.clone())))
+}
+
+fn matches(filter: &Value, ev: &Value) -> bool {
+    let kinds = filter["kinds"].as_array().cloned().unwrap_or_default();
+    let wanted = filter["#p"].as_array().cloned().unwrap_or_default();
+    let ps: Vec<Value> = ev["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t[0] == "p")
+        .map(|t| t[1].clone())
+        .collect();
+    kinds.contains(&ev["kind"]) && ps.iter().any(|p| wanted.contains(p))
+}
+
 impl State {
+    /// Start delivering to a subscription. One that was held first gets what was
+    /// broadcast meanwhile, as deadhop-relay delivers the events it held.
+    fn activate(
+        &self,
+        conn: usize,
+        sub: String,
+        filter: Value,
+        tx: &mpsc::UnboundedSender<String>,
+        was_held: bool,
+    ) {
+        let mut subs = self.subs.lock().unwrap();
+        for ev in self.history.lock().unwrap().iter() {
+            if was_held && matches(&filter, ev) {
+                let _ = tx.send(json!(["EVENT", sub, ev]).to_string());
+            }
+        }
+        let _ = tx.send(json!(["EOSE", sub]).to_string());
+        subs.insert(conn, (sub, filter, tx.clone()));
+    }
+
     fn serve(&self, wrap_raw: Value) {
         let wrap: Event = serde_json::from_value(wrap_raw).unwrap();
         wrap.verify().expect("wrap signature");
@@ -321,17 +451,10 @@ impl State {
 
     pub fn broadcast(&self, event_json: &str) {
         let ev: Value = serde_json::from_str(event_json).unwrap();
-        let ps: Vec<Value> = ev["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|t| t[0] == "p")
-            .map(|t| t[1].clone())
-            .collect();
-        for (sub, filter, tx) in self.subs.lock().unwrap().values() {
-            let kinds = filter["kinds"].as_array().cloned().unwrap_or_default();
-            let wanted = filter["#p"].as_array().cloned().unwrap_or_default();
-            if kinds.contains(&ev["kind"]) && ps.iter().any(|p| wanted.contains(p)) {
+        let subs = self.subs.lock().unwrap();
+        self.history.lock().unwrap().push(ev.clone());
+        for (sub, filter, tx) in subs.values() {
+            if matches(filter, &ev) {
                 let _ = tx.send(json!(["EVENT", sub, ev]).to_string());
             }
         }

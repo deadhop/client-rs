@@ -150,6 +150,9 @@ asked for:
   encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
   client reads a reply only when the event inside is signed by the service's key and names
   your request; it ignores everything else.
+- **Who reads your replies.** A relay may ask the client to authenticate (NIP-42) and then
+  deliver replies only to the key they are addressed to. The client answers with its own
+  key and never waits for the challenge, so relays that do not ask work as before.
 - **What it says.** Invoices and service info must have exactly the expected fields, in range.
   The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
   the invoice id or amount you asked for.

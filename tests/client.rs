@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{info, invoice, rpc_error, tag_names, tool_result, work_of, FakeService, INVOICE_ID};
+use common::{
+    info, invoice, rpc_error, tag_names, tool_result, work_of, AuthMode, FakeService, INVOICE_ID,
+};
 use deadhop_client::{
     ConfigError, CreateInvoice, Deadhop, Error, ErrorCode, InvoiceStatus, Options, WaitOptions,
 };
@@ -593,6 +595,89 @@ async fn a_connect_whose_caller_gave_up_is_not_remembered_either() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     s.answer_normally();
     assert_eq!(d.info().await.unwrap().name, "deadhop");
+    d.close().await;
+}
+
+/// The one AUTH event a test expects, checked against what NIP-42 asks for.
+fn assert_auth(s: &FakeService, d: &Deadhop, auth: &nostr::prelude::Event, challenge: &str) {
+    auth.verify().unwrap();
+    assert_eq!(auth.kind.as_u16(), 22242);
+    assert_eq!(auth.content, "");
+    assert_eq!(auth.pubkey.to_hex(), d.pubkey());
+    assert_eq!(
+        tag_names(auth),
+        [
+            vec!["relay".to_string(), s.url.clone()],
+            vec!["challenge".to_string(), challenge.to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_relay_that_asks_for_auth_gets_it_from_the_session_key() {
+    let s = FakeService::start().await;
+    s.auth(AuthMode::Hold);
+    let d = client(&s);
+    assert_eq!(d.info().await.unwrap().name, "deadhop");
+    let (challenges, auths) = (s.challenges(), s.auths());
+    assert_eq!(challenges.len(), 1);
+    assert_eq!(auths.len(), 1, "each challenge is answered once");
+    assert_auth(&s, &d, &auths[0], &challenges[0]);
+    assert_eq!(s.reqs(), 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_relay_that_never_asks_gets_no_auth() {
+    let s = FakeService::start().await;
+    let d = client(&s);
+    assert_eq!(d.info().await.unwrap().name, "deadhop");
+    assert!(s.auths().is_empty());
+    assert_eq!(s.reqs(), 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_subscription_closed_for_auth_is_sent_again() {
+    let s = FakeService::start().await;
+    s.auth(AuthMode::CloseFirst);
+    let d = client(&s);
+    assert_eq!(d.info().await.unwrap().name, "deadhop");
+    assert_eq!(s.reqs(), 2);
+    let (challenges, auths) = (s.challenges(), s.auths());
+    assert_eq!(auths.len(), 1);
+    assert_auth(&s, &d, &auths[0], &challenges[0]);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_subscription_closed_for_auth_again_is_not_retried_forever() {
+    let s = FakeService::start().await;
+    s.auth(AuthMode::AlwaysClose);
+    let d = Deadhop::new(options(&s).call_timeout(Duration::from_millis(500))).unwrap();
+    assert_eq!(d.info().await.unwrap_err().code, ErrorCode::Timeout);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.reqs(), 2);
+    assert_eq!(s.auths().len(), 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_new_connection_answers_its_new_challenge() {
+    let s = FakeService::start().await;
+    s.auth(AuthMode::Hold);
+    s.set_tool("get_invoice", tool_result(invoice(json!({}))));
+    let d = client(&s);
+    d.info().await.unwrap();
+    s.hang_up();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    d.get_invoice(INVOICE_ID).await.unwrap();
+    let (challenges, auths) = (s.challenges(), s.auths());
+    assert_eq!(challenges.len(), 2);
+    assert_ne!(challenges[0], challenges[1]);
+    assert_eq!(auths.len(), 2);
+    assert_auth(&s, &d, &auths[0], &challenges[0]);
+    assert_auth(&s, &d, &auths[1], &challenges[1]);
     d.close().await;
 }
 
