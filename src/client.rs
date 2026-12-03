@@ -1,6 +1,7 @@
 //! The client: one lazily opened connection to one deadhop service.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use nostr::prelude::{Keys, PublicKey};
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
+use crate::challenge::{solve_work, Challenge, ChallengeAnswer, CHALLENGE_RETRIES};
 use crate::config::{parse_config, parse_secret, ConfigError, ServiceConfig};
 use crate::error::{Error, ErrorCode};
 use crate::models::{parse_info, parse_invoice, Invoice, InvoiceStatus, ServiceInfo};
@@ -24,6 +26,11 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// MCP protocol version sent in `initialize`.
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Answers a spam check for [`Deadhop::create_invoice`]: see [`Options::on_challenge`].
+pub type ChallengeHook = Arc<
+    dyn Fn(Challenge) -> BoxFuture<'static, Result<Option<ChallengeAnswer>, Error>> + Send + Sync,
+>;
 
 /// How to reach a service and who signs. Start with [`Options::new`].
 #[derive(Clone)]
@@ -44,6 +51,8 @@ pub struct Options {
     pub max_pow_bits: u8,
     /// Name sent to the service as `clientInfo.name` (default `deadhop-client-rs`).
     pub client_name: String,
+    /// Answers spam checks instead of the automatic work route (default: none).
+    pub on_challenge: Option<ChallengeHook>,
 }
 
 impl Options {
@@ -61,6 +70,7 @@ impl Options {
             call_timeout: CALL_TIMEOUT,
             max_pow_bits: MAX_POW_BITS,
             client_name: "deadhop-client-rs".to_string(),
+            on_challenge: None,
         }
     }
 
@@ -88,6 +98,26 @@ impl Options {
         self
     }
 
+    /// Answer spam checks with `hook` instead of the automatic work route.
+    ///
+    /// While the service sees invoice spam, `create_invoice` may get a [`Challenge`]
+    /// back. With a hook, the client calls it with the challenge and sends the request
+    /// again with the [`ChallengeAnswer`] it returns (the work done with
+    /// [`solve_work`], and the puzzle's answer if it took that route). Returning
+    /// `Ok(None)` declines: the call then fails with [`ErrorCode::Capacity`] and the
+    /// challenge ([`Error::challenge`]). An error from the hook is returned as it is.
+    ///
+    /// Without a hook, the client does the work route by itself when the challenge
+    /// offers one within [`max_pow_bits`](Options::max_pow_bits).
+    pub fn on_challenge<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(Challenge) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<ChallengeAnswer>, Error>> + Send + 'static,
+    {
+        self.on_challenge = Some(Arc::new(move |c| hook(c).boxed()));
+        self
+    }
+
     /// Set the name sent to the service as `clientInfo.name`.
     pub fn client_name(mut self, name: impl Into<String>) -> Self {
         self.client_name = name.into();
@@ -108,6 +138,10 @@ impl fmt::Debug for Options {
             .field("call_timeout", &self.call_timeout)
             .field("max_pow_bits", &self.max_pow_bits)
             .field("client_name", &self.client_name)
+            .field(
+                "on_challenge",
+                &self.on_challenge.as_ref().map(|_| "<hook>"),
+            )
             .finish()
     }
 }
@@ -207,6 +241,7 @@ struct Inner {
     call_timeout: Duration,
     max_pow_bits: u8,
     client_name: String,
+    on_challenge: Option<ChallengeHook>,
     session: Mutex<Slot>,
     attempts: AtomicU64,
 }
@@ -256,6 +291,7 @@ impl Deadhop {
                 call_timeout: options.call_timeout,
                 max_pow_bits: options.max_pow_bits,
                 client_name: options.client_name,
+                on_challenge: options.on_challenge,
                 session: Mutex::new(Slot::Empty),
                 attempts: AtomicU64::new(0),
             }),
@@ -355,6 +391,12 @@ impl Deadhop {
     ///
     /// Fails with [`ErrorCode::PowFailed`] before sending anything if the service asks
     /// for more work than [`Options::max_pow_bits`].
+    ///
+    /// When the service answers with a spam check, the request is sent again with its
+    /// answer: from [`Options::on_challenge`] when set, else by the work route when the
+    /// check offers one within [`Options::max_pow_bits`]. Otherwise, or after
+    /// [`CHALLENGE_RETRIES`] answers, it fails with [`ErrorCode::Capacity`] and the
+    /// check in [`Error::challenge`]. Dropping the future stops any work.
     pub async fn create_invoice(&self, request: CreateInvoice) -> Result<Invoice, Error> {
         let session = self.current().await?;
         let mut args = Map::new();
@@ -372,14 +414,40 @@ impl Deadhop {
             session.info.pow_bits
         };
         check_bits(bits, self.inner.max_pow_bits)?;
-        let raw = tool(
-            &session.transport,
-            "create_invoice",
-            Value::Object(args),
-            self.inner.call_timeout,
-            Some((bits, self.inner.max_pow_bits)),
-        )
-        .await?;
+        let mut answered = 0;
+        let raw = loop {
+            let error = match tool(
+                &session.transport,
+                "create_invoice",
+                Value::Object(args.clone()),
+                self.inner.call_timeout,
+                Some((bits, self.inner.max_pow_bits)),
+            )
+            .await
+            {
+                Ok(raw) => break raw,
+                Err(e) => e,
+            };
+            let Some(challenge) = error.challenge().filter(|_| answered < CHALLENGE_RETRIES) else {
+                return Err(error);
+            };
+            let answer = match &self.inner.on_challenge {
+                Some(hook) => match hook(challenge.clone()).await? {
+                    Some(answer) => answer,
+                    None => return Err(error),
+                },
+                None => match challenge.work_bits {
+                    Some(work) if work <= self.inner.max_pow_bits => ChallengeAnswer::work(
+                        challenge.token.clone(),
+                        solve_work(&challenge.token, work).await?,
+                    ),
+                    _ => return Err(error),
+                },
+            };
+            answered += 1;
+            // A fresh request, with its own proof of work, carrying the answer.
+            args.insert("challenge".into(), answer.to_value());
+        };
         let invoice = parse_invoice(&raw)?;
         // Never report an answer about another amount as this invoice.
         if invoice.amount_sat != request.amount_sat {

@@ -115,7 +115,7 @@ match deadhop.create_invoice(CreateInvoice::new(500)).await {
 | `Unauthorized` | This key may not do that (is it in `DEADHOP_ADMINS`?) |
 | `InvalidParams` | The request was refused as invalid (amount out of range, bad id) |
 | `NotFound` | No such invoice |
-| `RateLimited`, `Capacity`, `Paused` | Try again later, or the operator stopped invoicing |
+| `RateLimited`, `Capacity`, `Paused` | Try again later, or the operator stopped invoicing. A `Capacity` error may carry a spam check (`e.challenge()`): see *Spam checks* |
 | `PowRejected`, `PowFailed` | The proof of work was refused (check the clock), or the service asks for more than `max_pow_bits` |
 | `Timeout`, `Network` | The service did not answer on these relays |
 | `BadResponse` | The answer failed validation and was discarded |
@@ -125,18 +125,50 @@ match deadhop.create_invoice(CreateInvoice::new(500)).await {
 `deadhop.info().await?` returns the service's limits (`min_amount_sat`, `max_amount_sat`,
 `max_expiry_secs`, …) and the proof of work it asks of your key.
 
+## Spam checks
+
+While a service sees invoice spam, it may answer `create_invoice` with a spam check instead of
+an invoice: a `Capacity` error that carries a `Challenge`. The check offers a work route
+(`work_bits`: SHA-256 work on the challenge's token, 16 to 28 bits) and, or, a picture puzzle for
+people. Passing it lets your key create a few invoices unchecked for a while (`pass_invoices`,
+`pass_secs`).
+
+By default the client takes the work route by itself: when the check offers it within
+`max_pow_bits`, it does the work on every core and sends the request again with the answer.
+Otherwise the call fails with `ErrorCode::Capacity` and the check in `e.challenge()`.
+
+To decide yourself (show the puzzle to a person, or refuse), set a hook. It gets the check and
+returns an answer, or `None` to decline (the call then fails with the check attached):
+
+```rust,ignore
+use deadhop_client::{solve_work, ChallengeAnswer, Options};
+
+let options = Options::new(server_pubkey, relays).on_challenge(|check| async move {
+    let Some(bits) = check.work_bits else { return Ok(None) }; // a puzzle only: decline
+    let nonce = solve_work(&check.token, bits).await?;
+    Ok(Some(ChallengeAnswer::work(check.token, nonce)))
+});
+```
+
+A puzzle answer is `ChallengeAnswer::puzzle(token, nonce, answer)`, with `puzzle.work_bits` of
+work and the answer passed through `normalise_answer(kind, raw)`. Each call answers at most two
+checks in a row; dropping its future stops the work. An operator key is never checked.
+
 ## API
 
 | Name | What it is |
 | --- | --- |
-| `Deadhop::new(Options::new(server_pubkey, relays))` | One service. `Options` also takes `secret_key`, `connect_timeout` (20 s), `call_timeout` (60 s), `max_pow_bits` (28). Fails with `ConfigError` for an unusable key or relay list |
+| `Deadhop::new(Options::new(server_pubkey, relays))` | One service. `Options` also takes `secret_key`, `connect_timeout` (20 s), `call_timeout` (60 s), `max_pow_bits` (28), `on_challenge` (a spam-check hook). Fails with `ConfigError` for an unusable key or relay list |
 | `info()` | `ServiceInfo`: name, network, limits, `pow_bits`, `is_admin` |
 | `create_invoice(CreateInvoice::new(sats).memo(..).expiry_secs(..))` | A new `Invoice` |
 | `get_invoice(id)` | The invoice now. Any key can read any invoice: the id is the capability |
 | `wait_for_invoice(id, WaitOptions)` | Polls until the status is in `until` (default `Confirmed` or `Expired`) |
 | `call_tool(name, json!({..}))` | Any other tool, such as the operator tools, as unvalidated JSON |
 | `close()` | Closes the relay connections; the next call opens them again |
-| `parse_invoice`, `parse_info`, `parse_config`, `normalize_pubkey`, `uri_matches` | The checks behind the client, for your own use |
+| `Error::challenge()` | The spam check of a `Capacity` error, if any: `Challenge`, `Puzzle`, `Bitmap` |
+| `solve_work(token, bits)` | The work on a check's token, on every core; dropping the future stops it |
+| `ChallengeAnswer`, `normalise_answer(kind, raw)`, `challenge_work_bits(token, nonce)` | Answering a check by hand |
+| `parse_invoice`, `parse_info`, `parse_config`, `normalize_pubkey`, `uri_matches`, `Challenge::parse` | The checks behind the client, for your own use |
 
 Runnable examples: `cargo run --example backend` (the code above), `guest` and `operator`. Each
 file lists the variables it reads.
@@ -153,7 +185,7 @@ asked for:
 - **Who reads your replies.** A relay may ask the client to authenticate (NIP-42) and then
   deliver replies only to the key they are addressed to. The client answers with its own
   key and never waits for the challenge, so relays that do not ask work as before.
-- **What it says.** Invoices and service info must have exactly the expected fields, in range.
+- **What it says.** Invoices, service info and spam checks must have exactly the expected fields, in range.
   The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
   the invoice id or amount you asked for.
 

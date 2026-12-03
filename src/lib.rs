@@ -33,6 +33,10 @@
 //! # }
 //! ```
 //!
+//! While the service sees invoice spam, it may answer `create_invoice` with a spam
+//! check ([`Challenge`]). The client does the work it asks for by itself, or hands
+//! the check to your [`Options::on_challenge`] hook.
+//!
 //! Errors carry a stable [`ErrorCode`] and a message fit to show to people. An
 //! operator key ([`Options::secret_key`]) creates invoices without proof of work and
 //! may call operator tools with [`Deadhop::call_tool`].
@@ -42,6 +46,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod challenge;
 mod client;
 mod config;
 mod error;
@@ -49,9 +54,14 @@ mod models;
 mod pow;
 mod transport;
 
+pub use challenge::{
+    challenge_work_bits, normalise_answer, solve_work, Bitmap, Challenge, ChallengeAnswer, Puzzle,
+    PuzzleInput, PuzzleKind, PuzzleShape, Turn, UnknownPuzzleKind, CHALLENGE_RETRIES,
+    MAX_CHALLENGE_BYTES, TOKEN_BYTES, TURN_STEPS,
+};
 pub use client::{
-    CreateInvoice, Deadhop, Options, WaitOptions, CALL_TIMEOUT, CONNECT_TIMEOUT, PROTOCOL_VERSION,
-    VERSION,
+    ChallengeHook, CreateInvoice, Deadhop, Options, WaitOptions, CALL_TIMEOUT, CONNECT_TIMEOUT,
+    PROTOCOL_VERSION, VERSION,
 };
 pub use config::{normalize_pubkey, parse_config, ConfigError, ServiceConfig};
 pub use error::{Error, ErrorCode, UnknownErrorCode};

@@ -10,7 +10,8 @@ use common::{
     info, invoice, rpc_error, tag_names, tool_result, work_of, AuthMode, FakeService, INVOICE_ID,
 };
 use deadhop_client::{
-    ConfigError, CreateInvoice, Deadhop, Error, ErrorCode, InvoiceStatus, Options, WaitOptions,
+    challenge_work_bits, normalise_answer, Challenge, ChallengeAnswer, ConfigError, CreateInvoice,
+    Deadhop, Error, ErrorCode, InvoiceStatus, Options, PuzzleKind, WaitOptions,
 };
 use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, ToBech32};
 use serde_json::{json, Value};
@@ -797,4 +798,207 @@ fn defaults() {
 fn deadhop_is_clone_send_sync() {
     fn check<T: Clone + Send + Sync + 'static>() {}
     check::<Deadhop>();
+}
+
+// ─── Spam checks ────────────────────────────────────────────────────────────
+
+const TOKEN: &str = "CzBVep_E6Q4zWH2ix-wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW-yBFao-02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn-kye4TOF2C";
+
+fn check(over: Value) -> Value {
+    let mut c = json!({
+        "v": 1, "token": TOKEN, "expires_at": 1_700_000_300, "work_bits": 16,
+        "pass_secs": 600, "pass_invoices": 3, "retry": false,
+    });
+    for (k, v) in over.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    c
+}
+
+fn checked(challenge: Value) -> Value {
+    rpc_error(json!({
+        "code": -32005,
+        "message": "a check is needed: see data.challenge",
+        "data": {"code": "capacity", "challenge": challenge},
+    }))
+}
+
+/// Answers with a check until the request carries `challenge` with enough work.
+fn service_with_check(s: &FakeService, challenge: Value) {
+    s.set_tool_fn("create_invoice", move |message| {
+        let answer = &message["params"]["arguments"]["challenge"];
+        let bits = challenge["work_bits"].as_u64().unwrap_or(0);
+        let ok = answer["token"] == challenge["token"]
+            && answer["nonce"]
+                .as_str()
+                .and_then(|n| challenge_work_bits(TOKEN, n))
+                .is_some_and(|b| u64::from(b) >= bits);
+        if ok {
+            tool_result(invoice(json!({})))
+        } else {
+            checked(challenge.clone())
+        }
+    });
+}
+
+fn create_calls(s: &FakeService) -> Vec<(Value, nostr::prelude::Event)> {
+    s.requests()
+        .into_iter()
+        .filter(|(m, _)| m["params"]["name"] == "create_invoice")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_check_is_passed_by_the_work_route() {
+    let s = FakeService::start().await;
+    service_with_check(&s, check(json!({})));
+    let d = client(&s);
+    let inv = d
+        .create_invoice(CreateInvoice::new(50_000).memo("table 4"))
+        .await
+        .unwrap();
+    assert_eq!(inv.id, INVOICE_ID);
+    let calls = create_calls(&s);
+    assert_eq!(calls.len(), 2);
+    let args = &calls[1].0["params"]["arguments"];
+    assert_eq!(args["amount_sat"], 50_000);
+    assert_eq!(args["memo"], "table 4");
+    assert_eq!(args["challenge"]["token"], TOKEN);
+    assert!(args["challenge"].get("answer").is_none());
+    let nonce = args["challenge"]["nonce"].as_str().unwrap();
+    assert!(challenge_work_bits(TOKEN, nonce).unwrap() >= 16);
+    // A fresh event, with the request's own proof of work.
+    assert_ne!(calls[0].1.id, calls[1].1.id);
+    assert!(work_of(&calls[1].1) >= 8);
+    assert!(tag_names(&calls[1].1)
+        .iter()
+        .any(|t| t[0] == "nonce" && t[2] == "8"));
+    d.close().await;
+}
+
+#[tokio::test]
+async fn the_hook_answers_the_check() {
+    let s = FakeService::start().await;
+    s.set_tool_fn("create_invoice", |message| {
+        if message["params"]["arguments"]["challenge"]["answer"] == "K7XMP" {
+            tool_result(invoice(json!({})))
+        } else {
+            checked(check(json!({"work_bits": 28})))
+        }
+    });
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let d = Deadhop::new(options(&s).on_challenge(move |c: Challenge| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(c.work_bits, Some(28));
+            Ok(Some(ChallengeAnswer::puzzle(
+                c.token,
+                "0",
+                normalise_answer(PuzzleKind::Characters, " k7 xmp "),
+            )))
+        }
+    }))
+    .unwrap();
+    d.create_invoice(CreateInvoice::new(50_000)).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let calls = create_calls(&s);
+    assert_eq!(
+        calls[1].0["params"]["arguments"],
+        json!({"amount_sat": 50_000, "challenge": {"token": TOKEN, "nonce": "0", "answer": "K7XMP"}})
+    );
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_declined_check_is_a_capacity_error_with_the_check() {
+    let s = FakeService::start().await;
+    service_with_check(&s, check(json!({})));
+    let d = Deadhop::new(options(&s).on_challenge(|_| async { Ok(None) })).unwrap();
+    let e = d
+        .create_invoice(CreateInvoice::new(50_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Capacity);
+    assert_eq!(e.challenge().unwrap().token, TOKEN);
+    assert_eq!(create_calls(&s).len(), 1);
+    // The hook's own error comes back as it is.
+    let d =
+        Deadhop::new(options(&s).on_challenge(|_| async { Err(Error::new(ErrorCode::Timeout)) }))
+            .unwrap();
+    let e = d
+        .create_invoice(CreateInvoice::new(50_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Timeout);
+    assert!(e.challenge().is_none());
+    d.close().await;
+}
+
+#[tokio::test]
+async fn too_much_work_or_a_puzzle_only_check_is_left_to_the_caller() {
+    let s = FakeService::start().await;
+    service_with_check(&s, check(json!({})));
+    let d = Deadhop::new(options(&s).max_pow_bits(15)).unwrap();
+    s.set_tool("get_info", tool_result(info(json!({"pow_bits": 0}))));
+    let e = d
+        .create_invoice(CreateInvoice::new(50_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Capacity);
+    assert_eq!(e.challenge().unwrap().work_bits, Some(16));
+    assert_eq!(create_calls(&s).len(), 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_malformed_check_is_a_plain_capacity_error() {
+    let s = FakeService::start().await;
+    s.set_tool("create_invoice", checked(check(json!({"v": 2}))));
+    let d = client(&s);
+    let e = d
+        .create_invoice(CreateInvoice::new(50_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Capacity);
+    assert_eq!(e.message, "The service is busy. Try again later.");
+    assert!(e.challenge().is_none());
+    assert_eq!(create_calls(&s).len(), 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn checks_are_answered_twice_at_most() {
+    let s = FakeService::start().await;
+    // Every answer is "wrong": a new check each time.
+    s.set_tool("create_invoice", checked(check(json!({"retry": true}))));
+    let d = client(&s);
+    let e = d
+        .create_invoice(CreateInvoice::new(50_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Capacity);
+    assert!(e.challenge().unwrap().retry);
+    assert_eq!(create_calls(&s).len(), 3);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn dropping_the_call_stops_the_work() {
+    let s = FakeService::start().await;
+    s.set_tool("create_invoice", checked(check(json!({"work_bits": 28}))));
+    let d = client(&s);
+    let call = d.create_invoice(CreateInvoice::new(50_000));
+    assert!(tokio::time::timeout(Duration::from_millis(500), call)
+        .await
+        .is_err());
+    assert_eq!(create_calls(&s).len(), 1);
+    d.close().await;
+}
+
+#[test]
+fn options_debug_hides_the_hook() {
+    let o = Options::new("x", ["wss://r.example"]).on_challenge(|_| async { Ok(None) });
+    assert!(format!("{o:?}").contains("on_challenge: Some(\"<hook>\")"));
+    assert!(o.clone().on_challenge.is_some());
 }

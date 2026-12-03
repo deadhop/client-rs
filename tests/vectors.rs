@@ -1,7 +1,8 @@
 //! The shared vectors: generated from the JavaScript client, so every client agrees.
 
 use deadhop_client::{
-    leading_zero_bits, parse_config, parse_info, parse_invoice, ConfigError, Error, ErrorCode,
+    challenge_work_bits, leading_zero_bits, normalise_answer, parse_config, parse_info,
+    parse_invoice, Challenge, ConfigError, Error, ErrorCode, PuzzleKind,
 };
 use serde_json::Value;
 
@@ -89,6 +90,70 @@ fn errors() {
             case["message"].as_str().unwrap(),
             "{}",
             case["error"]
+        );
+        assert_eq!(
+            e.challenge().is_some(),
+            case["challenge"].as_bool().unwrap(),
+            "{}",
+            case["error"]
+        );
+        if let Some(c) = e.challenge() {
+            assert_eq!(c.token, case["error"]["data"]["challenge"]["token"]);
+        }
+    }
+}
+
+#[test]
+fn challenge() {
+    for case in cases("challenge") {
+        let name = case["name"].as_str().unwrap();
+        let got = Challenge::parse(&case["value"]);
+        assert_eq!(got.is_some(), case["ok"] == true, "{name}");
+        if let Some(c) = got {
+            // What was parsed is what was sent, field for field.
+            assert_eq!(serde_json::to_value(&c).unwrap(), case["value"], "{name}");
+        }
+    }
+}
+
+#[test]
+fn challenge_work() {
+    for case in cases("challenge_work") {
+        let token = case["token"].as_str().unwrap();
+        let nonce = case["nonce"].as_str().unwrap();
+        assert_eq!(
+            challenge_work_bits(token, nonce).map(u64::from),
+            case["bits"].as_u64(),
+            "{nonce}"
+        );
+        // The first nonce with that much work, searching from 0 on one thread.
+        if let Some(want) = case["first_with"].as_u64() {
+            let first = (0u64..)
+                .map(|n| format!("{n:x}"))
+                .find(|n| u64::from(challenge_work_bits(token, n).unwrap()) >= want)
+                .unwrap();
+            assert_eq!(first, nonce, "first with {want}");
+        }
+    }
+    assert_eq!(challenge_work_bits("AAAA", "0"), None);
+    let token = cases("challenge_work")[0]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for bad in ["", "A", "0x1", "11111111111111111", "-1"] {
+        assert_eq!(challenge_work_bits(&token, bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn answer_normalise() {
+    for case in cases("answer_normalise") {
+        let kind: PuzzleKind = case["kind"].as_str().unwrap().parse().unwrap();
+        let raw = case["raw"].as_str().unwrap();
+        assert_eq!(
+            normalise_answer(kind, raw),
+            case["answer"].as_str().unwrap(),
+            "{kind:?} {raw:?}"
         );
     }
 }
