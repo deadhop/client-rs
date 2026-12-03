@@ -8,6 +8,8 @@ const dist = process.argv[2];
 const s = await import(pathToFileURL(`${dist}/schemas.js`).href);
 const api = await import(pathToFileURL(`${dist}/api.js`).href);
 const pow = await import(pathToFileURL(`${dist}/pow.js`).href);
+const ch = await import(pathToFileURL(`${dist}/challenge.js`).href);
+const { createHash } = await import('node:crypto');
 const require = createRequire(pathToFileURL(`${dist}/`).href);
 const nip19m = await import(pathToFileURL(require.resolve('nostr-tools/nip19')).href); const nip19 = nip19m.npubEncode ? nip19m : (nip19m.default ?? nip19m.nip19);
 
@@ -107,6 +109,76 @@ const errorCases = [
   { code: -32601, message: 'Method not found' },
 ];
 
+// --- spam-shield checks ---
+const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
+const TOKEN = b64url(Uint8Array.from({ length: 108 }, (_, i) => (i * 37 + 11) & 255));
+const bitmap = (w, h, over = {}) => ({
+  w, h, depth: 2, px: Buffer.from(Uint8Array.from({ length: Math.ceil((w * h * 2) / 8) }, (_, i) => (i * 7) & 255)).toString('base64'), ...over,
+});
+const puzzles = {
+  characters: { kind: 'characters', work_bits: 20, input: 'text', length: 5, image: bitmap(200, 72) },
+  upright: { kind: 'upright', work_bits: 20, input: 'turn', turn: { steps: 24 }, image: bitmap(160, 160) },
+  odd: { kind: 'odd', work_bits: 20, input: 'choose', choose: 2, tiles: Array.from({ length: 12 }, () => bitmap(48, 48)) },
+  count: { kind: 'count', of: 'circle', work_bits: 20, input: 'number', image: bitmap(200, 100) },
+};
+const challenge = (over = {}) => ({
+  v: 1, token: TOKEN, expires_at: 1700000300, work_bits: 24, pass_secs: 600, pass_invoices: 3, retry: false,
+  puzzle: puzzles.characters, ...over,
+});
+const challengeCases = {
+  'characters': challenge(),
+  'upright': challenge({ puzzle: puzzles.upright }),
+  'odd ones out': challenge({ puzzle: puzzles.odd }),
+  'count': challenge({ puzzle: puzzles.count }),
+  'work only': without(challenge(), 'puzzle'),
+  'puzzle only': without(challenge(), 'work_bits'),
+  'a retry': challenge({ retry: true }),
+  'neither route': without(without(challenge(), 'puzzle'), 'work_bits'),
+  'version 2': challenge({ v: 2 }),
+  'unknown field': { ...challenge(), extra: 1 },
+  'work_bits 15': challenge({ work_bits: 15 }),
+  'work_bits 29': challenge({ work_bits: 29 }),
+  'token too long': challenge({ token: 'A'.repeat(257) }),
+  'token of 107 bytes': challenge({ token: b64url(new Uint8Array(107)) }),
+  'unknown kind': challenge({ puzzle: { ...puzzles.characters, kind: 'question' } }),
+  'kind with the wrong input': challenge({ puzzle: { ...puzzles.characters, input: 'number' } }),
+  'bitmap too small': challenge({ puzzle: { ...puzzles.characters, image: bitmap(15, 72) } }),
+  'bitmap too large': challenge({ puzzle: { ...puzzles.characters, image: bitmap(321, 72) } }),
+  'pixels of the wrong length': challenge({ puzzle: { ...puzzles.characters, image: { ...bitmap(200, 72), px: 'AAAA' } } }),
+  'pixels not base64': challenge({ puzzle: { ...puzzles.characters, image: { ...bitmap(200, 72), px: '!!!!' } } }),
+  'depth 1': challenge({ puzzle: { ...puzzles.characters, image: bitmap(200, 72, { depth: 1 }) } }),
+  'eleven tiles': challenge({ puzzle: { ...puzzles.odd, tiles: puzzles.odd.tiles.slice(1) } }),
+  'count without of': challenge({ puzzle: without(puzzles.count, 'of') }),
+  'over 16 KB': challenge({ puzzle: { ...puzzles.odd, tiles: Array.from({ length: 12 }, () => bitmap(96, 96)) } }),
+};
+const leading = (buf) => { let n = 0; for (const b of buf) { if (b === 0) { n += 8; continue; } n += Math.clz32(b) - 24; break; } return n; };
+const workBits = (token, nonce) => {
+  const nb = Buffer.alloc(8); nb.writeBigUInt64BE(BigInt(`0x${nonce}`));
+  return leading(createHash('sha256').update(Buffer.from(token, 'base64url')).update(nb).digest());
+};
+const challengeWork = ['0', '1', '2', 'ff', '1a2b', 'deadbeef', 'ffffffffffffffff', '123456789abcdef0']
+  .map((nonce) => ({ token: TOKEN, nonce, bits: workBits(TOKEN, nonce) }));
+// The first nonces with at least 4, 8 and 12 bits, as a miner finds them.
+for (const want of [4, 8, 12]) {
+  let n = 0;
+  while (workBits(TOKEN, n.toString(16)) < want) n += 1;
+  challengeWork.push({ token: TOKEN, nonce: n.toString(16), bits: workBits(TOKEN, n.toString(16)), first_with: want });
+}
+// The JS client's own check agrees.
+for (const w of challengeWork) {
+  if (w.nonce.length <= 13 && ch.workOk(Buffer.from(TOKEN, 'base64url'), parseInt(w.nonce, 16), w.bits) !== true) throw new Error(`workOk disagrees at ${w.nonce}`);
+}
+const answerCases = [
+  ['characters', ' k7 xmp '], ['characters', 'ACDEF'], ['upright', '25'], ['upright', '-1'], ['upright', '0'],
+  ['odd', '9, 3'], ['odd', '3 9'], ['count', ' 007 '], ['count', '12'],
+];
+errorCases.push(
+  { code: -32005, message: 'a check is needed: see data.challenge', data: { code: 'capacity', challenge: challenge() } },
+  { code: -32005, message: 'a check is needed: see data.challenge', data: { code: 'capacity', challenge: challenge({ v: 2 }) } },
+  { code: -32005, message: 'a check is needed: see data.challenge', data: { code: 'capacity', challenge: 'nope' } },
+  { code: -32004, message: 'slow down', data: { code: 'rate_limited', challenge: challenge() } },
+);
+
 const out = {
   about: 'Generated by gen-vectors.mjs from @deadhop/client (deadhop/js). Every deadhop client must agree with these outcomes.',
   config: Object.entries(configCases).map(([name, input]) => {
@@ -115,7 +187,10 @@ const out = {
   }),
   invoice: Object.entries(invoiceCases).map(([name, value]) => ({ name, value, ok: s.InvoiceSchema.safeParse(value).success })),
   info: Object.entries(infoCases).map(([name, value]) => ({ name, value, ok: s.InfoSchema.safeParse(value).success })),
-  errors: errorCases.map((error) => { const e = api.toApiError(error); return { error, code: e.code, message: e.message }; }),
+  errors: errorCases.map((error) => { const e = api.toApiError(error); return { error, code: e.code, message: e.message, challenge: e.challenge !== undefined }; }),
+  challenge: Object.entries(challengeCases).map(([name, value]) => ({ name, value, ok: s.ChallengeSchema.safeParse(value).success })),
+  challenge_work: challengeWork,
+  answer_normalise: answerCases.map(([kind, raw]) => ({ kind, raw, answer: ch.normaliseAnswer(kind, raw) })),
   error_messages: Object.fromEntries(['invalid_params','unauthorized','not_found','pow_rejected','rate_limited','capacity','paused','internal','bad_response','pow_failed','timeout','network'].map((c) => [c, new api.ApiError(c).message])),
   leading_zero_bits: ['ffff', '0fff', '00ff', '000f', '0000', '7fff', '3fff', '1fff', '0800', '0001'].map((hex) => ({ hex: hex.padEnd(64, 'f'), bits: pow.leadingZeroBits(hex.padEnd(64, 'f')) })),
 };

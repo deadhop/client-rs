@@ -155,12 +155,12 @@ pub struct ServiceInfo {
     pub is_admin: bool,
 }
 
-struct Invalid;
+pub(crate) struct Invalid;
 
-type Checked<T> = Result<T, Invalid>;
+pub(crate) type Checked<T> = Result<T, Invalid>;
 
 /// JSON numbers: whole floats count as integers (as in JavaScript); booleans never do.
-fn int(v: &Value, lo: u64, hi: Option<u64>) -> Checked<u64> {
+pub(crate) fn int(v: &Value, lo: u64, hi: Option<u64>) -> Checked<u64> {
     let Value::Number(n) = v else {
         return Err(Invalid);
     };

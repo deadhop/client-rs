@@ -5,6 +5,8 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
+use crate::challenge::Challenge;
+
 /// Why a call failed. The first eight come from the service itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
@@ -127,6 +129,8 @@ pub struct Error {
     pub code: ErrorCode,
     /// The code's fixed text, followed by a detail in parentheses when there is one.
     pub message: String,
+    /// With [`ErrorCode::Capacity`] only: the spam check that lets the request through.
+    challenge: Option<Box<Challenge>>,
 }
 
 impl Error {
@@ -135,6 +139,7 @@ impl Error {
         Error {
             code,
             message: code.default_message().to_string(),
+            challenge: None,
         }
     }
 
@@ -148,14 +153,33 @@ impl Error {
         Error {
             code,
             message: format!("{} ({detail})", code.default_message()),
+            challenge: None,
         }
+    }
+
+    /// A [`ErrorCode::Capacity`] error that carries `challenge`.
+    pub(crate) fn challenged(challenge: Challenge) -> Self {
+        Error {
+            challenge: Some(Box::new(challenge)),
+            ..Error::new(ErrorCode::Capacity)
+        }
+    }
+
+    /// The spam check the service asks for, with [`ErrorCode::Capacity`] only.
+    ///
+    /// `None` when the service is simply busy, or sent a check this client does not
+    /// understand. [`Deadhop::create_invoice`](crate::Deadhop::create_invoice) answers
+    /// it by itself when it can (see [`Options::on_challenge`](crate::Options::on_challenge)).
+    pub fn challenge(&self) -> Option<&Challenge> {
+        self.challenge.as_deref()
     }
 
     /// Map a JSON-RPC error object from the service to an [`Error`].
     ///
     /// Only the reason given for invalid parameters is shown; every other code keeps
     /// its fixed text, so nothing else the service says reaches the caller. Anything
-    /// without a known `data.code` is a [`ErrorCode::Network`] error.
+    /// without a known `data.code` is a [`ErrorCode::Network`] error. A `capacity`
+    /// error keeps `data.challenge` when it is a well-formed [`Challenge`].
     pub fn from_rpc_error(error: &Value) -> Self {
         let code = error
             .get("data")
@@ -167,6 +191,13 @@ impl Error {
                 Some(r) => Error::with_detail(ErrorCode::InvalidParams, r),
                 None => Error::new(ErrorCode::InvalidParams),
             },
+            // Anything but a well-formed check leaves a plain `capacity`.
+            Some(ErrorCode::Capacity) => {
+                match error["data"].get("challenge").and_then(Challenge::parse) {
+                    Some(challenge) => Error::challenged(challenge),
+                    None => Error::new(ErrorCode::Capacity),
+                }
+            }
             Some(c) if c.is_from_service() => Error::new(c),
             _ => Error::new(ErrorCode::Network),
         }
