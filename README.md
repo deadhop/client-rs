@@ -10,6 +10,8 @@
 Create bitcoin invoices on a [deadhop](https://deadhop.run) service and check that they are paid,
 from your Rust backend.
 
+[![crates.io](https://img.shields.io/crates/v/deadhop-client?style=for-the-badge)](https://crates.io/crates/deadhop-client)
+[![docs.rs](https://img.shields.io/docsrs/deadhop-client?style=for-the-badge)](https://docs.rs/deadhop-client)
 [![CI](https://img.shields.io/github/actions/workflow/status/deadhop/client-rs/ci.yml?branch=main&style=for-the-badge&label=ci)](https://github.com/deadhop/client-rs/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-5fc6b9?style=for-the-badge)](Cargo.toml)
 [![License](https://img.shields.io/github/license/deadhop/client-rs?style=for-the-badge)](LICENSE)
@@ -23,12 +25,9 @@ the Rust sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/main/
 and has no UI: show the invoice with the JavaScript components, or your own page.
 
 ```sh
-cargo add --git https://github.com/deadhop/client-rs deadhop-client
+cargo add deadhop-client
 cargo add tokio --features rt-multi-thread,macros
 ```
-
-Not on crates.io yet: until the first release (`cargo add deadhop-client`), depend on this
-repository.
 
 Rust 1.88 or later, on Tokio. The Nostr cryptography comes from
 [`nostr`](https://crates.io/crates/nostr) (rust-nostr, the same library the deadhop service
