@@ -5,8 +5,8 @@ Releases go to [crates.io](https://crates.io/crates/deadhop-client) from a tag, 
 token. crates.io only offers trusted publishing for a crate that already exists, so **the first
 version is published by hand**, once.
 
-The name `deadhop-client` is free on crates.io today. Nothing reserves it until the first
-publish, so do the first release soon.
+That was done for 0.1.0, and trusted publishing is set up: every release now follows *Each
+later release*. The first-release steps stay below for a new crate or a new owner.
 
 ## First release (once)
 
@@ -61,11 +61,3 @@ The workflow checks that the tag matches the crate version, runs fmt, clippy, th
 the packaging dry run, gets a short-lived token from crates.io through `id-token: write`, and
 publishes. A version on crates.io is permanent; a bad one can be yanked (`cargo yank`) but not
 replaced.
-
-After the first release, change the README's install line to `cargo add deadhop-client`, and
-add the crates.io and docs.rs badges:
-
-```md
-[![crates.io](https://img.shields.io/crates/v/deadhop-client?style=for-the-badge)](https://crates.io/crates/deadhop-client)
-[![docs.rs](https://img.shields.io/docsrs/deadhop-client?style=for-the-badge)](https://docs.rs/deadhop-client)
-```
