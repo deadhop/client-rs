@@ -26,16 +26,17 @@ A deadhop service has no web address. Your code reaches it through Nostr relays,
 but the service's public key and a relay it listens on. This crate handles that connection,
 the proof of work a public invoice needs, and checking every answer before you see it. It is
 the Rust sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/main/packages/client)
-and has no UI: show the invoice with the JavaScript components, or your own page.
+and has no UI. Show the invoice with the JavaScript components, or on your own page.
 
 ```sh
 cargo add deadhop-client
 cargo add tokio --features rt-multi-thread,macros
 ```
 
-Rust 1.88 or later, on Tokio. The Nostr cryptography comes from
+It needs Rust 1.88 or later and runs on Tokio. The Nostr cryptography comes from
 [`nostr`](https://crates.io/crates/nostr) (rust-nostr, the same library the deadhop service
-uses), TLS from rustls with the ring provider: no OpenSSL, no `unsafe` in this crate.
+uses), and TLS from rustls with the ring provider. There is no OpenSSL, and no `unsafe` in this
+crate.
 
 ## Create an invoice and check it is paid
 
@@ -69,21 +70,23 @@ Create one `Deadhop` per process. It is `Clone + Send + Sync` (clones share one 
 hand it to every task that needs it. It connects on first use, keeps one connection, and tries
 again on the next call after a failure.
 
-**Who signs.** Leave out `secret_key` and the client makes a throwaway key: a guest. A guest can create
-invoices only if the service allows public invoicing, and first mines the proof of work it asks
-for, off the async runtime. Set an `nsec` (or hex) whose public key is in the
-service's operators (`DEADHOP_ADMINS`) to skip the work. **An operator key can also manage the
-service:** keep it in your server's secrets. See
+### Who signs
+
+Leave out `secret_key` and the client makes a throwaway key, which makes it a guest. A guest can
+create invoices only if the service allows public invoicing, and it first mines the work the
+service asks for, off the async runtime. Set an `nsec` (or hex) whose public key is in the
+service's operators (`DEADHOP_ADMINS`) to skip the work. An operator key can also manage the
+service, so keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).
 
 ## Check before you fulfil
 
-- `Detected` means the payment was seen, not that it is final: an unconfirmed payment can still
-  disappear. Wait for `Confirmed`.
-- An `Expired` invoice can still become `Confirmed`: the service keeps watching for late
-  payments.
-- Check the amount too, when someone else created the invoice.
-- There are no webhooks. Poll `get_invoice`, or wait in a task:
+`Detected` means the payment has been seen. It is not final yet, and an unconfirmed payment can
+still disappear, so wait for `Confirmed`. An `Expired` invoice can still become `Confirmed`,
+because the service keeps watching for late payments. When someone else created the invoice,
+check the amount too.
+
+There are no webhooks. Poll `get_invoice`, or wait in a task:
 
 ```rust,ignore
 let invoice = deadhop
@@ -99,8 +102,8 @@ let invoice = deadhop
 
 ## Errors
 
-Every failure is a `deadhop_client::Error` with a stable `code`, and a message fit to show to
-people:
+Every failure is a `deadhop_client::Error` with a stable `code` and a message fit to show to
+people.
 
 ```rust,ignore
 use deadhop_client::ErrorCode;
@@ -126,18 +129,18 @@ match deadhop.create_invoice(CreateInvoice::new(500)).await {
 
 `ErrorCode::as_str()` gives the same snake_case names the other deadhop clients use.
 `deadhop.info().await?` returns the service's limits (`min_amount_sat`, `max_amount_sat`,
-`max_expiry_secs`, …) and the proof of work it asks of your key.
+`max_expiry_secs`, …) and how much proof of work it asks of your key.
 
 ## Spam checks
 
 While a service sees invoice spam, it may answer `create_invoice` with a spam check instead of
-an invoice: a `Capacity` error that carries a `Challenge`. The check offers a work route
-(`work_bits`: SHA-256 work on the challenge's token, 16 to 28 bits) and, or, a picture puzzle for
-people. Passing it lets your key create a few invoices unchecked for a while (`pass_invoices`,
+an invoice. The check comes as a `Capacity` error that carries a `Challenge`. It offers a work
+route (`work_bits` of SHA-256 work on the challenge's token, 16 to 28 bits), a picture puzzle for
+people, or both. Passing it lets your key create a few invoices unchecked for a while (`pass_invoices`,
 `pass_secs`).
 
-By default the client takes the work route by itself: when the check offers it within
-`max_pow_bits`, it does the work on every core and sends the request again with the answer.
+By default the client takes the work route by itself. When the check offers it within
+`max_pow_bits`, the client does the work on every core and sends the request again with the answer.
 Otherwise the call fails with `ErrorCode::Capacity` and the check in `e.challenge()`.
 
 To decide yourself (show the puzzle to a person, or refuse), set a hook. It gets the check and
@@ -155,7 +158,7 @@ let options = Options::new(server_pubkey, relays).on_challenge(|check| async mov
 
 A puzzle answer is `ChallengeAnswer::puzzle(token, nonce, answer)`, with `puzzle.work_bits` of
 work and the answer passed through `normalise_answer(kind, raw)`. Each call answers at most two
-checks in a row; dropping its future stops the work. An operator key is never checked.
+checks in a row, and dropping its future stops the work. An operator key is never checked.
 
 ## API
 
@@ -173,31 +176,33 @@ checks in a row; dropping its future stops the work. An operator key is never ch
 | `ChallengeAnswer`, `normalise_answer(kind, raw)`, `challenge_work_bits(token, nonce)` | Answering a check by hand |
 | `parse_invoice`, `parse_info`, `parse_config`, `normalize_pubkey`, `uri_matches`, `Challenge::parse` | The checks behind the client, for your own use |
 
-Runnable examples: `cargo run --example backend` (the code above), `guest` and `operator`. Each
+The runnable examples are `cargo run --example backend` (the code above), `guest` and `operator`. Each
 file lists the variables it reads.
 
 ## What is checked
 
 The client refuses an answer before you see it when it is not the service's or not what you
-asked for:
+asked for.
 
-- **Who answered.** Anyone can publish an event to your key on a relay. Replies arrive
-  encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
-  client reads a reply only when the event inside is signed by the service's key and names
-  your request; it ignores everything else.
-- **Who reads your replies.** A relay may ask the client to authenticate (NIP-42) and then
-  deliver replies only to the key they are addressed to. The client answers with its own
-  key and never waits for the challenge, so relays that do not ask work as before.
-- **What it says.** Invoices, service info and spam checks must have exactly the expected fields, in range.
-  The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
-  the invoice id or amount you asked for.
+It checks who answered. Anyone can publish an event to your key on a relay. Replies arrive
+encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
+client reads a reply only when the event inside is signed by the service's key and names your
+request, and it ignores everything else.
 
-These are the same rules as the JavaScript client's: both are tested against one set of cases
+It lets a relay limit who reads your replies. A relay may ask the client to authenticate (NIP-42)
+and then deliver replies only to the key they are addressed to. The client answers with its own
+key and never waits for the challenge, so relays that do not ask work as before.
+
+It checks what the answer says. Invoices, service info and spam checks must have exactly the
+expected fields, in range. The `bip21` URI must pay exactly the invoice's address and amount, and
+an answer must be about the invoice id or amount you asked for.
+
+The JavaScript client follows the same rules, and both are tested against one set of cases
 (`tests/vectors.json`, generated from `@deadhop/client` by `tests/gen-vectors.mjs`).
 
 ## Develop
 
-Requirements: Rust 1.88+ and [`just`](https://github.com/casey/just).
+You need Rust 1.88+ and [`just`](https://github.com/casey/just).
 
 ```sh
 just check      # rustfmt, clippy -D warnings, tests, docs, cargo publish --dry-run
@@ -234,7 +239,7 @@ just e2e
 ```
 
 Releases go to crates.io from a `vX.Y.Z` tag, with trusted publishing after a first publish by
-hand: see [RELEASING.md](RELEASING.md).
+hand. [RELEASING.md](RELEASING.md) has the steps.
 
 ## Contributing
 
