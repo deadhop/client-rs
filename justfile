@@ -18,3 +18,7 @@ test:
 # End to end against a running service (see tests/e2e.rs for the variables)
 e2e:
     cargo test --test e2e -- --nocapture
+
+# The prose gate CI runs (needs qc: cargo install --locked --git https://github.com/deadhop/qc --tag v0.1.0)
+prose:
+    qc prose
